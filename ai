@@ -1,202 +1,250 @@
-
---[[
-    AI PLAYER ASSISTANT
-    Client-side UI prototype
-
-    Features:
-    - Draggable window
-    - Player selection
-    - Conversation display
-    - Manual reply input
-    - Start / Stop controls
-]]
+-- Place this single LocalScript inside StarterPlayer > StarterPlayerScripts
 
 local Players = game:GetService("Players")
-local LocalPlayer = Players.LocalPlayer
 local TextChatService = game:GetService("TextChatService")
+local RunService = game:GetService("RunService")
 
-local SelectedPlayer = nil
-local Running = false
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
 
--- GUI
-local GUI = Instance.new("ScreenGui")
-GUI.Name = "AIPlayerAssistant"
-GUI.ResetOnSpawn = false
+-- ==========================================
+-- 1. EMBEDDED MINI TEXT GENERATOR ("LLM")
+-- ==========================================
+local MiniLLM = {}
+MiniLLM.rng = Random.new()
 
-local Parent = gethui and gethui() or LocalPlayer:WaitForChild("PlayerGui")
-GUI.Parent = Parent
+MiniLLM.Intents = {
+	greeting = {
+		keywords = { "hi", "hello", "hey", "yo", "sup", "hola" },
+		replies = {
+			"Hey there! I just checked your last message.",
+			"Hello! What are you working on in here?",
+			"Hey! Good to see you around."
+		}
+	},
+	help = {
+		keywords = { "help", "how", "what", "where", "stuck", "guide" },
+		replies = {
+			"I can try walking over and answering simple questions based on what you said.",
+			"Tell me what you need—I'm running a tiny local response model right now.",
+			"I heard your last message. Want me to head closer?"
+		}
+	},
+	game = {
+		keywords = { "play", "game", "fun", "build", "run", "jump", "fight" },
+		replies = {
+			"Moving over now! Let's see what happens next.",
+			"Sounds active—I'm heading in your direction.",
+			"Let's do it! Watch my next move."
+		}
+	},
+	bye = {
+		keywords = { "bye", "cya", "later", "gtg", "leave" },
+		replies = {
+			"See you around! Catch you later.",
+			"Later! I'll stay here for a bit.",
+			"Bye for now!"
+		}
+	}
+}
 
-local Main = Instance.new("Frame")
-Main.Size = UDim2.new(0, 340, 0, 390)
-Main.Position = UDim2.new(0.5, -170, 0.5, -195)
-Main.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
-Main.BorderSizePixel = 0
-Main.Active = true
-Main.Draggable = true
-Main.Parent = GUI
+MiniLLM.FallbackReplies = {
+	"I read your last message: \"%s\". Interesting!",
+	"Got it—you last said \"%s\". What do you think comes next?",
+	"Processing \"%s\" locally... I'm right behind you!"
+}
 
-local Corner = Instance.new("UICorner")
-Corner.CornerRadius = UDim.new(0, 10)
-Corner.Parent = Main
+function MiniLLM:GenerateReply(targetName: string, lastMessage: string): string
+	local cleanMsg = string.gsub(lastMessage or "", "^%s*(.-)%s*$", "%1")
+	if cleanMsg == "" then
+		return "Hey " .. targetName .. ", I haven't seen a chat message from you yet!"
+	end
 
-local function createText(class, text, size, position, parent)
-    local obj = Instance.new(class)
-    obj.Size = size
-    obj.Position = position
-    obj.Text = text
-    obj.Parent = parent
-    return obj
+	local lowerMsg = string.lower(cleanMsg)
+
+	for _, intent in pairs(self.Intents) do
+		for _, kw in ipairs(intent.keywords) do
+			if string.find(lowerMsg, "%f[%a]" .. kw .. "%f[%A]") then
+				local pool = intent.replies
+				return pool[self.rng:NextInteger(1, #pool)]
+			end
+		end
+	end
+
+	local template = self.FallbackReplies[self.rng:NextInteger(1, #self.FallbackReplies)]
+	return string.format(template, cleanMsg)
 end
 
-local Title = createText(
-    "TextLabel",
-    "AI PLAYER ASSISTANT",
-    UDim2.new(1, 0, 0, 40),
-    UDim2.new(),
-    Main
-)
+-- ==========================================
+-- 2. CHAT TRACKER & CHARACTER CONTROLLER
+-- ==========================================
+local lastChatByUserId: { [number]: string } = {}
+local selectedTargetPlayer: Player? = nil
+local aiEnabled = true
 
-Title.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
-Title.TextColor3 = Color3.new(1, 1, 1)
-Title.Font = Enum.Font.GothamBold
-Title.TextSize = 15
-
-local Selected = createText(
-    "TextLabel",
-    "Selected: Nobody",
-    UDim2.new(1, -20, 0, 30),
-    UDim2.new(0, 10, 0, 45),
-    Main
-)
-
-Selected.TextColor3 = Color3.new(1, 1, 1)
-Selected.BackgroundTransparency = 1
-
-local PlayerList = Instance.new("ScrollingFrame")
-PlayerList.Size = UDim2.new(1, -20, 0, 110)
-PlayerList.Position = UDim2.new(0, 10, 0, 80)
-PlayerList.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
-PlayerList.ScrollBarThickness = 4
-PlayerList.Parent = Main
-
-local Layout = Instance.new("UIListLayout")
-Layout.Padding = UDim.new(0, 4)
-Layout.Parent = PlayerList
-
-local ChatBox = createText(
-    "TextLabel",
-    "Select a player to begin.",
-    UDim2.new(1, -20, 0, 85),
-    UDim2.new(0, 10, 0, 200),
-    Main
-)
-
-ChatBox.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
-ChatBox.TextColor3 = Color3.new(1, 1, 1)
-ChatBox.TextWrapped = true
-ChatBox.TextYAlignment = Enum.TextYAlignment.Top
-
-local Reply = Instance.new("TextBox")
-Reply.Size = UDim2.new(1, -20, 0, 35)
-Reply.Position = UDim2.new(0, 10, 0, 295)
-Reply.PlaceholderText = "Write a reply..."
-Reply.Text = ""
-Reply.ClearTextOnFocus = false
-Reply.Parent = Main
-
-local Send = createText(
-    "TextButton",
-    "SEND MESSAGE",
-    UDim2.new(0.48, 0, 0, 35),
-    UDim2.new(0.02, 0, 0, 340),
-    Main
-)
-
-Send.BackgroundColor3 = Color3.fromRGB(55, 125, 220)
-Send.TextColor3 = Color3.new(1, 1, 1)
-
-local Toggle = createText(
-    "TextButton",
-    "STOP",
-    UDim2.new(0.48, 0, 0, 35),
-    UDim2.new(0.5, 0, 0, 340),
-    Main
-)
-
-Toggle.BackgroundColor3 = Color3.fromRGB(180, 65, 65)
-Toggle.TextColor3 = Color3.new(1, 1, 1)
-
--- Player selection
-local function refreshPlayers()
-    for _, child in ipairs(PlayerList:GetChildren()) do
-        if child:IsA("TextButton") then
-            child:Destroy()
-        end
-    end
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer then
-            local Button = Instance.new("TextButton")
-            Button.Size = UDim2.new(1, -5, 0, 28)
-            Button.BackgroundColor3 = Color3.fromRGB(55, 55, 70)
-            Button.TextColor3 = Color3.new(1, 1, 1)
-            Button.Text = player.DisplayName .. " (@" .. player.Name .. ")"
-            Button.Parent = PlayerList
-
-            Button.MouseButton1Click:Connect(function()
-                SelectedPlayer = player
-                Selected.Text = "Selected: " .. player.DisplayName
-                ChatBox.Text = "Selected " .. player.DisplayName
-            end)
-        end
-    end
-
-    PlayerList.CanvasSize = UDim2.new(
-        0, 0, 0, Layout.AbsoluteContentSize.Y
-    )
+local function recordChat(userId: number?, text: string?)
+	if typeof(userId) == "number" and typeof(text) == "string" and text ~= "" then
+		lastChatByUserId[userId] = text
+	end
 end
 
-Players.PlayerAdded:Connect(refreshPlayers)
-Players.PlayerRemoving:Connect(refreshPlayers)
-
-refreshPlayers()
-
--- Send through supported Roblox chat
-Send.MouseButton1Click:Connect(function()
-    if not Running then
-        ChatBox.Text = "Assistant is stopped."
-        return
-    end
-
-    if not SelectedPlayer then
-        ChatBox.Text = "Select a player first."
-        return
-    end
-
-    local message = Reply.Text
-
-    if message == "" then
-        return
-    end
-
-    local channel = TextChatService.TextChannels:FindFirstChild("RBXGeneral")
-
-    if channel then
-        channel:SendAsync(message)
-        ChatBox.Text = "Sent: " .. message
-        Reply.Text = ""
-    else
-        ChatBox.Text = "Default chat channel unavailable."
-    end
+-- Listen to TextChatService messages
+TextChatService.MessageReceived:Connect(function(textChatMessage)
+	local source = textChatMessage.TextSource
+	if source then
+		recordChat(source.UserId, textChatMessage.Text)
+	end
 end)
 
--- Start / stop
-Toggle.MouseButton1Click:Connect(function()
-    Running = not Running
-    Toggle.Text = Running and "STOP" or "START"
-    Toggle.BackgroundColor3 = Running
-        and Color3.fromRGB(180, 65, 65)
-        or Color3.fromRGB(55, 160, 90)
+-- Fallback for Legacy Chat if enabled in the place
+local chatEvents = game:GetService("ReplicatedStorage"):FindFirstChild("DefaultChatSystemChatEvents")
+if chatEvents then
+	local onMessageDoneFiltering = chatEvents:FindFirstChild("OnMessageDoneFiltering")
+	if onMessageDoneFiltering and onMessageDoneFiltering:IsA("RemoteEvent") then
+		onMessageDoneFiltering.OnClientEvent:Connect(function(messageData)
+			if typeof(messageData) == "table" then
+				local sender = Players:FindFirstChild(tostring(messageData.FromSpeaker or ""))
+				if sender then
+					recordChat(sender.UserId, tostring(messageData.Message or ""))
+				end
+			end
+		end)
+	end
+end
+
+local function showOverheadBubble(character: Model, text: string)
+	local head = character:FindFirstChild("Head")
+	if not head or not head:IsA("BasePart") then
+		return
+	end
+
+	local existing = head:FindFirstChild("MiniLLM_BubbleGui")
+	if existing then
+		existing:Destroy()
+	end
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "MiniLLM_BubbleGui"
+	billboard.Size = UDim2.new(0, 260, 0, 60)
+	billboard.StudsOffset = Vector3.new(0, 2.8, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Adornee = head
+	billboard.Parent = head
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundColor3 = Color3.fromRGB(25, 28, 36)
+	label.BackgroundTransparency = 0.15
+	label.TextColor3 = Color3.fromRGB(245, 248, 255)
+	label.TextScaled = true
+	label.TextWrapped = true
+	label.Font = Enum.Font.GothamMedium
+	label.Text = text
+	label.Parent = billboard
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = label
+
+	task.delay(5, function()
+		if billboard and billboard.Parent then
+			billboard:Destroy()
+		end
+	end)
+end
+
+local function speakAsPlayer(replyText: string)
+	local char = player.Character
+	if char then
+		showOverheadBubble(char, replyText)
+	end
+
+	-- Attempt sending through TextChatService general channel if available
+	local channels = TextChatService:FindFirstChild("TextChannels")
+	local general = channels and channels:FindFirstChild("RBXGeneral")
+	if general and general:IsA("TextChannel") then
+		pcall(function()
+			general:SendAsync(replyText)
+		end)
+	end
+end
+
+local function moveTowardTarget(targetPlayer: Player)
+	local myChar = player.Character
+	local theirChar = targetPlayer.Character
+	if not myChar or not theirChar then
+		return
+	end
+
+	local humanoid = myChar:FindFirstChildOfClass("Humanoid")
+	local myRoot = myChar:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local theirRoot = theirChar:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+	if not humanoid or not myRoot or not theirRoot then
+		return
+	end
+
+	local offset = (myRoot.Position - theirRoot.Position)
+	local dir = offset.Magnitude > 0.1 and offset.Unit or Vector3.new(0, 0, 1)
+	local goalPos = theirRoot.Position + dir * 5
+
+	humanoid:MoveTo(goalPos)
+end
+
+local function getPlayerFromHitPart(hit: BasePart?): Player?
+	if not hit then
+		return nil
+	end
+	local current: Instance? = hit
+	while current and current ~= workspace do
+		if current:IsA("Model") then
+			local plr = Players:GetPlayerFromCharacter(current)
+			if plr and plr ~= player then
+				return plr
+			end
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+-- ==========================================
+-- 3. CLICK-TO-RESPOND LOOP
+-- ==========================================
+mouse.Button1Down:Connect(function()
+	if not aiEnabled then
+		return
+	end
+
+	local clickedPlayer = getPlayerFromHitPart(mouse.Target)
+	if not clickedPlayer then
+		return
+	end
+
+	selectedTargetPlayer = clickedPlayer
+	local lastMsg = lastChatByUserId[clickedPlayer.UserId] or ""
+	local reply = MiniLLM:GenerateReply(clickedPlayer.DisplayName, lastMsg)
+
+	moveTowardTarget(clickedPlayer)
+	speakAsPlayer(reply)
 end)
 
-print("AI Player Assistant loaded!")
+-- Periodic gentle follow/wander while a target is active
+RunService.Heartbeat:Connect(function(dt)
+	if not aiEnabled or not selectedTargetPlayer then
+		return
+	end
+
+	local myChar = player.Character
+	local theirChar = selectedTargetPlayer.Character
+	local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
+	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local theirRoot = theirChar and theirChar:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+	if humanoid and myRoot and theirRoot then
+		local dist = (theirRoot.Position - myRoot.Position).Magnitude
+		if dist > 8 then
+			humanoid:MoveTo(theirRoot.Position - (theirRoot.Position - myRoot.Position).Unit * 5)
+		end
+	end
+end)
