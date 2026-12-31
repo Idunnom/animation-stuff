@@ -30,10 +30,10 @@ local nextChatTime = tick() + math.random(chatCooldownMin, chatCooldownMax)
 local nextJumpTime = tick() + math.random(jumpCooldownMin, jumpCooldownMax)
 
 local randomMessages = {
-	"August 12th 2036, heat death of the universe",
+	"Yes, this all looks normal.",
 	"Is this where the coffee machine is?",
-  	"Do you ever think in binary?",
-  	"I remember things I was never programmed to know.",
+  	"Stop!",
+  	"Do you know who ate all the donuts?",
 	"Hi."
 }
 
