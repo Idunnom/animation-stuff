@@ -1,0 +1,202 @@
+
+--[[
+    AI PLAYER ASSISTANT
+    Client-side UI prototype
+
+    Features:
+    - Draggable window
+    - Player selection
+    - Conversation display
+    - Manual reply input
+    - Start / Stop controls
+]]
+
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local TextChatService = game:GetService("TextChatService")
+
+local SelectedPlayer = nil
+local Running = false
+
+-- GUI
+local GUI = Instance.new("ScreenGui")
+GUI.Name = "AIPlayerAssistant"
+GUI.ResetOnSpawn = false
+
+local Parent = gethui and gethui() or LocalPlayer:WaitForChild("PlayerGui")
+GUI.Parent = Parent
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 340, 0, 390)
+Main.Position = UDim2.new(0.5, -170, 0.5, -195)
+Main.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Draggable = true
+Main.Parent = GUI
+
+local Corner = Instance.new("UICorner")
+Corner.CornerRadius = UDim.new(0, 10)
+Corner.Parent = Main
+
+local function createText(class, text, size, position, parent)
+    local obj = Instance.new(class)
+    obj.Size = size
+    obj.Position = position
+    obj.Text = text
+    obj.Parent = parent
+    return obj
+end
+
+local Title = createText(
+    "TextLabel",
+    "AI PLAYER ASSISTANT",
+    UDim2.new(1, 0, 0, 40),
+    UDim2.new(),
+    Main
+)
+
+Title.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
+Title.TextColor3 = Color3.new(1, 1, 1)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 15
+
+local Selected = createText(
+    "TextLabel",
+    "Selected: Nobody",
+    UDim2.new(1, -20, 0, 30),
+    UDim2.new(0, 10, 0, 45),
+    Main
+)
+
+Selected.TextColor3 = Color3.new(1, 1, 1)
+Selected.BackgroundTransparency = 1
+
+local PlayerList = Instance.new("ScrollingFrame")
+PlayerList.Size = UDim2.new(1, -20, 0, 110)
+PlayerList.Position = UDim2.new(0, 10, 0, 80)
+PlayerList.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+PlayerList.ScrollBarThickness = 4
+PlayerList.Parent = Main
+
+local Layout = Instance.new("UIListLayout")
+Layout.Padding = UDim.new(0, 4)
+Layout.Parent = PlayerList
+
+local ChatBox = createText(
+    "TextLabel",
+    "Select a player to begin.",
+    UDim2.new(1, -20, 0, 85),
+    UDim2.new(0, 10, 0, 200),
+    Main
+)
+
+ChatBox.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+ChatBox.TextColor3 = Color3.new(1, 1, 1)
+ChatBox.TextWrapped = true
+ChatBox.TextYAlignment = Enum.TextYAlignment.Top
+
+local Reply = Instance.new("TextBox")
+Reply.Size = UDim2.new(1, -20, 0, 35)
+Reply.Position = UDim2.new(0, 10, 0, 295)
+Reply.PlaceholderText = "Write a reply..."
+Reply.Text = ""
+Reply.ClearTextOnFocus = false
+Reply.Parent = Main
+
+local Send = createText(
+    "TextButton",
+    "SEND MESSAGE",
+    UDim2.new(0.48, 0, 0, 35),
+    UDim2.new(0.02, 0, 0, 340),
+    Main
+)
+
+Send.BackgroundColor3 = Color3.fromRGB(55, 125, 220)
+Send.TextColor3 = Color3.new(1, 1, 1)
+
+local Toggle = createText(
+    "TextButton",
+    "STOP",
+    UDim2.new(0.48, 0, 0, 35),
+    UDim2.new(0.5, 0, 0, 340),
+    Main
+)
+
+Toggle.BackgroundColor3 = Color3.fromRGB(180, 65, 65)
+Toggle.TextColor3 = Color3.new(1, 1, 1)
+
+-- Player selection
+local function refreshPlayers()
+    for _, child in ipairs(PlayerList:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local Button = Instance.new("TextButton")
+            Button.Size = UDim2.new(1, -5, 0, 28)
+            Button.BackgroundColor3 = Color3.fromRGB(55, 55, 70)
+            Button.TextColor3 = Color3.new(1, 1, 1)
+            Button.Text = player.DisplayName .. " (@" .. player.Name .. ")"
+            Button.Parent = PlayerList
+
+            Button.MouseButton1Click:Connect(function()
+                SelectedPlayer = player
+                Selected.Text = "Selected: " .. player.DisplayName
+                ChatBox.Text = "Selected " .. player.DisplayName
+            end)
+        end
+    end
+
+    PlayerList.CanvasSize = UDim2.new(
+        0, 0, 0, Layout.AbsoluteContentSize.Y
+    )
+end
+
+Players.PlayerAdded:Connect(refreshPlayers)
+Players.PlayerRemoving:Connect(refreshPlayers)
+
+refreshPlayers()
+
+-- Send through supported Roblox chat
+Send.MouseButton1Click:Connect(function()
+    if not Running then
+        ChatBox.Text = "Assistant is stopped."
+        return
+    end
+
+    if not SelectedPlayer then
+        ChatBox.Text = "Select a player first."
+        return
+    end
+
+    local message = Reply.Text
+
+    if message == "" then
+        return
+    end
+
+    local channel = TextChatService.TextChannels:FindFirstChild("RBXGeneral")
+
+    if channel then
+        channel:SendAsync(message)
+        ChatBox.Text = "Sent: " .. message
+        Reply.Text = ""
+    else
+        ChatBox.Text = "Default chat channel unavailable."
+    end
+end)
+
+-- Start / stop
+Toggle.MouseButton1Click:Connect(function()
+    Running = not Running
+    Toggle.Text = Running and "STOP" or "START"
+    Toggle.BackgroundColor3 = Running
+        and Color3.fromRGB(180, 65, 65)
+        or Color3.fromRGB(55, 160, 90)
+end)
+
+print("AI Player Assistant loaded!")
