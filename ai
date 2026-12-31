@@ -1,250 +1,585 @@
--- Place this single LocalScript inside StarterPlayer > StarterPlayerScripts
+--[[
+	TinyBrain: a very small neural language model that drives your character.
+	Put this in a LocalScript inside StarterPlayer > StarterPlayerScripts.
 
+	P               turn the AI on / off (off gives you your controls back)
+	Click a player  the AI replies to the last thing they said
+
+	To teach it something, add lines to DATA below. It trains when you join.
+]]
+
+--==================== TRAINING DATA ====================--
+-- { what it hears, what it says }.  <tags> are body actions it can choose.
+local DATA = [[
+hi|<wave> hey there
+hi|<wave> hello how are you
+hello|<wave> hi nice to see you
+hey|<wave> yo whats up
+yo|<wave> hey whats up
+how are you|im doing good how about you
+how are you|<jump> great thanks for asking
+whats up|not much just walking around
+what are you doing|just exploring the map
+what is your name|im tiny brain nice to meet you
+who are you|im a tiny ai controlling this character
+are you a bot|yes im a little ai driving this guy
+are you real|nope im a little ai driving this guy
+are you an ai|yes im a very small one
+follow me|<follow> ok lead the way
+follow|<follow> sure im right behind you
+come here|<come> ok coming
+come|<come> on my way
+stop|<stop> ok ill stay here
+stay there|<stop> ok i wont move
+go away|<walk> ok ill give you some space
+leave me alone|<walk> ok sorry about that
+jump|<jump> boing
+can you jump|<jump> of course watch this
+dance|<dance> watch my moves
+can you dance|<dance> you bet
+wave|<wave> hi hi
+sit|<sit> ok sitting down
+sit down|<sit> this is comfy
+spin|<spin> wheee
+do a trick|<spin> ta da
+bye|<wave> bye see you later
+goodbye|<wave> see ya have fun
+cya|<wave> later
+thanks|no problem
+thank you|<wave> you are welcome
+lol|<laugh> haha that was funny
+haha|<laugh> hehe
+tell me a joke|why did the noob fall because he did not jump <laugh>
+you are cool|<cheer> thanks you are cool too
+nice|<cheer> yeah very nice
+good job|<cheer> thank you so much
+i love this game|<cheer> me too its fun
+do you like this game|yeah its pretty fun
+you are bad|thats ok im still learning
+noob|hey we all start somewhere
+i hate you|that was not very nice
+you are dumb|my brain is pretty small to be fair
+can we be friends|<cheer> sure we can be friends
+do you want to play|<jump> yes lets play
+what should we do|<follow> you pick and ill tag along
+where are you|<wave> im right over here
+look over there|<point> ooh what is that
+help|<come> what do you need
+help me|<come> ill try my best
+i am sad|<come> sorry to hear that i hope it gets better
+i won|<cheer> congrats
+i lost|aw you will get it next time
+yes|cool
+no|oh ok
+why|im not sure my brain is tiny
+what|sorry let me try again hi
+unknownwords|hmm i dont know that one yet
+unknownwords|sorry my brain is small what do you mean
+idle|<walk>
+idle|<walk>
+idle|<walk>
+idle|<walk> time to explore
+idle|<jump>
+idle|<dance>
+idle|<spin>
+idle|<stop> hmm let me think
+idle|<wave> hi everyone
+]]
+
+-- chat slang -> words the model knows
+local SLANG = {
+	u = "you", r = "are", ur = "your", ya = "you", wanna = "want", pls = "", plz = "",
+	please = "", sup = "whats up", wassup = "whats up", hii = "hi", helo = "hello",
+	im = "i am", youre = "you are", ty = "thanks", thx = "thanks", gj = "good job",
+	lmao = "lol", xd = "lol", gtg = "bye", hru = "how are you", ok = "yes", yeah = "yes", nah = "no",
+}
+
+--==================== THE BRAIN ====================--
+-- input: words heard (weighted) + the last two words said
+-- one tanh hidden layer -> softmax over every word it knows
+local HIDDEN, EPOCHS, RATE = 24, 140, 0.12
+local rng = Random.new()
+
+local words, ids = {}, {}
+local function id(word)
+	if not ids[word] then
+		table.insert(words, word)
+		ids[word] = #words
+	end
+	return ids[word]
+end
+local START, STOP = id("<start>"), id("<end>")
+
+local function normalize(text)
+	local out = {}
+	for raw in text:lower():gsub("'", ""):gmatch("%a+") do
+		for w in (SLANG[raw] or raw):gmatch("%a+") do
+			table.insert(out, w)
+		end
+	end
+	return out
+end
+
+local pairsList, seenIn, prompts = {}, {}, {}
+for line in DATA:gmatch("[^\n]+") do
+	local heard, reply = line:match("^(.-)|(.+)$")
+	local prompt = {}
+	for w in heard:gmatch("%a+") do
+		table.insert(prompt, id(w))
+	end
+	local answer = {}
+	for w in reply:gmatch("%S+") do
+		table.insert(answer, id(w))
+	end
+	table.insert(answer, STOP)
+	table.insert(pairsList, { prompt = prompt, answer = answer })
+
+	if not prompts[heard] then
+		prompts[heard] = true
+		for _, w in prompt do
+			seenIn[w] = (seenIn[w] or 0) + 1
+		end
+	end
+end
+local V = #words
+
+-- rare words ("follow") matter more than common ones ("you")
+local function promptFeatures(prompt)
+	local feats, total = {}, 0
+	for _, w in prompt do
+		local weight = 1 / (seenIn[w] or 1)
+		weight = math.sqrt(weight)
+		table.insert(feats, { w, weight })
+		total += weight * weight
+	end
+	for _, f in feats do
+		f[2] *= 1.5 / math.sqrt(total)
+	end
+	return feats
+end
+
+local function randomRow(n, scale)
+	local t = table.create(n, 0)
+	for i = 1, n do
+		t[i] = (rng:NextNumber() - 0.5) * scale
+	end
+	return t
+end
+
+local Win, Wout, hBias, oBias = {}, {}, randomRow(HIDDEN, 0), table.create(V, 0)
+for i = 1, V * 3 do
+	Win[i] = randomRow(HIDDEN, 0.3)
+end
+for i = 1, V do
+	Wout[i] = randomRow(HIDDEN, 0.3)
+end
+
+local function forward(feats, prev1, prev2)
+	local active = table.clone(feats)
+	table.insert(active, { V + prev1, 1 })
+	table.insert(active, { V * 2 + prev2, 1 })
+
+	local h = table.clone(hBias)
+	for _, f in active do
+		local row, x = Win[f[1]], f[2]
+		for j = 1, HIDDEN do
+			h[j] += row[j] * x
+		end
+	end
+	for j = 1, HIDDEN do
+		h[j] = math.tanh(h[j])
+	end
+
+	local p, highest = table.create(V, 0), -math.huge
+	for v = 1, V do
+		local row, sum = Wout[v], oBias[v]
+		for j = 1, HIDDEN do
+			sum += row[j] * h[j]
+		end
+		p[v] = sum
+		highest = math.max(highest, sum)
+	end
+	local total = 0
+	for v = 1, V do
+		p[v] = math.exp(p[v] - highest)
+		total += p[v]
+	end
+	for v = 1, V do
+		p[v] /= total
+	end
+	return p, h, active
+end
+
+local function learn(feats, prev1, prev2, target, rate)
+	local p, h, active = forward(feats, prev1, prev2)
+	local back = table.create(HIDDEN, 0)
+	for v = 1, V do
+		local err = p[v] - (v == target and 1 or 0)
+		if math.abs(err) > 0.001 then
+			local row = Wout[v]
+			for j = 1, HIDDEN do
+				back[j] += err * row[j]
+				row[j] -= rate * err * h[j]
+			end
+			oBias[v] -= rate * err
+		end
+	end
+	for j = 1, HIDDEN do
+		back[j] *= 1 - h[j] * h[j]
+		hBias[j] -= rate * back[j]
+	end
+	for _, f in active do
+		local row, x = Win[f[1]], f[2]
+		for j = 1, HIDDEN do
+			row[j] -= rate * x * back[j]
+		end
+	end
+end
+
+local function train(onProgress)
+	local order = table.clone(pairsList)
+	local lastYield = os.clock()
+	for epoch = 1, EPOCHS do
+		local rate = RATE * (1 - 0.7 * epoch / EPOCHS)
+		for i = #order, 2, -1 do
+			local k = rng:NextInteger(1, i)
+			order[i], order[k] = order[k], order[i]
+		end
+		for _, pair in order do
+			local feats = promptFeatures(pair.prompt)
+			local prev1, prev2 = START, START
+			for _, target in pair.answer do
+				learn(feats, prev1, prev2, target, rate)
+				prev1, prev2 = target, prev1
+			end
+			if os.clock() - lastYield > 0.008 then -- don't freeze the game
+				onProgress(epoch / EPOCHS)
+				task.wait()
+				lastYield = os.clock()
+			end
+		end
+	end
+end
+
+local function encode(text)
+	local prompt, unknown = {}, 0
+	for _, w in normalize(text) do
+		if not ids[w] then -- "heyyyy" -> "hey"
+			local short, n = w, 1
+			while n > 0 do
+				short, n = short:gsub("(%a)%1", "%1")
+			end
+			if ids[short] then
+				w = short
+			end
+		end
+		if ids[w] and seenIn[ids[w]] then
+			table.insert(prompt, ids[w])
+		else
+			unknown += 1
+		end
+	end
+	if #prompt == 0 or unknown > #prompt then
+		prompt = { ids.unknownwords }
+	end
+	return prompt
+end
+
+-- returns the sentence to say and a list of actions to perform
+local function think(text)
+	local feats = promptFeatures(encode(text))
+	local prev1, prev2 = START, START
+	local said, actions = {}, {}
+	for _ = 1, 16 do
+		local p = forward(feats, prev1, prev2)
+		local best = 0
+		for v = 1, V do
+			best = math.max(best, p[v])
+		end
+		-- sample, ignoring unlikely words so it stays readable
+		local total = 0
+		for v = 1, V do
+			p[v] = if p[v] >= best * 0.25 then p[v] * p[v] else 0
+			total += p[v]
+		end
+		local roll, choice = rng:NextNumber() * total, STOP
+		for v = 1, V do
+			roll -= p[v]
+			if p[v] > 0 and roll <= 0 then
+				choice = v
+				break
+			end
+		end
+		if choice == STOP then
+			break
+		end
+		local action = words[choice]:match("^<(%a+)>$")
+		if action then
+			table.insert(actions, action)
+		else
+			table.insert(said, words[choice])
+		end
+		prev1, prev2 = choice, prev1
+	end
+	return table.concat(said, " "), actions
+end
+
+--==================== THE BODY ====================--
 local Players = game:GetService("Players")
 local TextChatService = game:GetService("TextChatService")
-local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 local mouse = player:GetMouse()
+local controls = require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
 
--- ==========================================
--- 1. EMBEDDED MINI TEXT GENERATOR ("LLM")
--- ==========================================
-local MiniLLM = {}
-MiniLLM.rng = Random.new()
+local enabled, ready = true, false
+local followTarget, followUntil = nil, 0
+local lastChat = {} -- [userId] = last message
 
-MiniLLM.Intents = {
-	greeting = {
-		keywords = { "hi", "hello", "hey", "yo", "sup", "hola" },
-		replies = {
-			"Hey there! I just checked your last message.",
-			"Hello! What are you working on in here?",
-			"Hey! Good to see you around."
-		}
-	},
-	help = {
-		keywords = { "help", "how", "what", "where", "stuck", "guide" },
-		replies = {
-			"I can try walking over and answering simple questions based on what you said.",
-			"Tell me what you need—I'm running a tiny local response model right now.",
-			"I heard your last message. Want me to head closer?"
-		}
-	},
-	game = {
-		keywords = { "play", "game", "fun", "build", "run", "jump", "fight" },
-		replies = {
-			"Moving over now! Let's see what happens next.",
-			"Sounds active—I'm heading in your direction.",
-			"Let's do it! Watch my next move."
-		}
-	},
-	bye = {
-		keywords = { "bye", "cya", "later", "gtg", "leave" },
-		replies = {
-			"See you around! Catch you later.",
-			"Later! I'll stay here for a bit.",
-			"Bye for now!"
-		}
-	}
-}
+local gui = Instance.new("ScreenGui")
+gui.Name = "TinyBrain"
+gui.ResetOnSpawn = false
+local label = Instance.new("TextLabel")
+label.Size = UDim2.fromOffset(330, 28)
+label.Position = UDim2.new(0.5, -165, 0, 8)
+label.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+label.BackgroundTransparency = 0.25
+label.TextColor3 = Color3.new(1, 1, 1)
+label.Font = Enum.Font.GothamMedium
+label.TextSize = 14
+label.Parent = gui
+gui.Parent = player:WaitForChild("PlayerGui")
 
-MiniLLM.FallbackReplies = {
-	"I read your last message: \"%s\". Interesting!",
-	"Got it—you last said \"%s\". What do you think comes next?",
-	"Processing \"%s\" locally... I'm right behind you!"
-}
-
-function MiniLLM:GenerateReply(targetName: string, lastMessage: string): string
-	local cleanMsg = string.gsub(lastMessage or "", "^%s*(.-)%s*$", "%1")
-	if cleanMsg == "" then
-		return "Hey " .. targetName .. ", I haven't seen a chat message from you yet!"
-	end
-
-	local lowerMsg = string.lower(cleanMsg)
-
-	for _, intent in pairs(self.Intents) do
-		for _, kw in ipairs(intent.keywords) do
-			if string.find(lowerMsg, "%f[%a]" .. kw .. "%f[%A]") then
-				local pool = intent.replies
-				return pool[self.rng:NextInteger(1, #pool)]
-			end
-		end
-	end
-
-	local template = self.FallbackReplies[self.rng:NextInteger(1, #self.FallbackReplies)]
-	return string.format(template, cleanMsg)
-end
-
--- ==========================================
--- 2. CHAT TRACKER & CHARACTER CONTROLLER
--- ==========================================
-local lastChatByUserId: { [number]: string } = {}
-local selectedTargetPlayer: Player? = nil
-local aiEnabled = true
-
-local function recordChat(userId: number?, text: string?)
-	if typeof(userId) == "number" and typeof(text) == "string" and text ~= "" then
-		lastChatByUserId[userId] = text
-	end
-end
-
--- Listen to TextChatService messages
-TextChatService.MessageReceived:Connect(function(textChatMessage)
-	local source = textChatMessage.TextSource
-	if source then
-		recordChat(source.UserId, textChatMessage.Text)
-	end
-end)
-
--- Fallback for Legacy Chat if enabled in the place
-local chatEvents = game:GetService("ReplicatedStorage"):FindFirstChild("DefaultChatSystemChatEvents")
-if chatEvents then
-	local onMessageDoneFiltering = chatEvents:FindFirstChild("OnMessageDoneFiltering")
-	if onMessageDoneFiltering and onMessageDoneFiltering:IsA("RemoteEvent") then
-		onMessageDoneFiltering.OnClientEvent:Connect(function(messageData)
-			if typeof(messageData) == "table" then
-				local sender = Players:FindFirstChild(tostring(messageData.FromSpeaker or ""))
-				if sender then
-					recordChat(sender.UserId, tostring(messageData.Message or ""))
-				end
-			end
-		end)
-	end
-end
-
-local function showOverheadBubble(character: Model, text: string)
-	local head = character:FindFirstChild("Head")
-	if not head or not head:IsA("BasePart") then
-		return
-	end
-
-	local existing = head:FindFirstChild("MiniLLM_BubbleGui")
-	if existing then
-		existing:Destroy()
-	end
-
-	local billboard = Instance.new("BillboardGui")
-	billboard.Name = "MiniLLM_BubbleGui"
-	billboard.Size = UDim2.new(0, 260, 0, 60)
-	billboard.StudsOffset = Vector3.new(0, 2.8, 0)
-	billboard.AlwaysOnTop = true
-	billboard.Adornee = head
-	billboard.Parent = head
-
-	local label = Instance.new("TextLabel")
-	label.Size = UDim2.fromScale(1, 1)
-	label.BackgroundColor3 = Color3.fromRGB(25, 28, 36)
-	label.BackgroundTransparency = 0.15
-	label.TextColor3 = Color3.fromRGB(245, 248, 255)
-	label.TextScaled = true
-	label.TextWrapped = true
-	label.Font = Enum.Font.GothamMedium
+local function status(text)
 	label.Text = text
-	label.Parent = billboard
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
-	corner.Parent = label
-
-	task.delay(5, function()
-		if billboard and billboard.Parent then
-			billboard:Destroy()
-		end
-	end)
 end
 
-local function speakAsPlayer(replyText: string)
-	local char = player.Character
-	if char then
-		showOverheadBubble(char, replyText)
-	end
-
-	-- Attempt sending through TextChatService general channel if available
-	local channels = TextChatService:FindFirstChild("TextChannels")
-	local general = channels and channels:FindFirstChild("RBXGeneral")
-	if general and general:IsA("TextChannel") then
-		pcall(function()
-			general:SendAsync(replyText)
-		end)
-	end
-end
-
-local function moveTowardTarget(targetPlayer: Player)
-	local myChar = player.Character
-	local theirChar = targetPlayer.Character
-	if not myChar or not theirChar then
-		return
-	end
-
-	local humanoid = myChar:FindFirstChildOfClass("Humanoid")
-	local myRoot = myChar:FindFirstChild("HumanoidRootPart") :: BasePart?
-	local theirRoot = theirChar:FindFirstChild("HumanoidRootPart") :: BasePart?
-
-	if not humanoid or not myRoot or not theirRoot then
-		return
-	end
-
-	local offset = (myRoot.Position - theirRoot.Position)
-	local dir = offset.Magnitude > 0.1 and offset.Unit or Vector3.new(0, 0, 1)
-	local goalPos = theirRoot.Position + dir * 5
-
-	humanoid:MoveTo(goalPos)
-end
-
-local function getPlayerFromHitPart(hit: BasePart?): Player?
-	if not hit then
-		return nil
-	end
-	local current: Instance? = hit
-	while current and current ~= workspace do
-		if current:IsA("Model") then
-			local plr = Players:GetPlayerFromCharacter(current)
-			if plr and plr ~= player then
-				return plr
-			end
-		end
-		current = current.Parent
+local function body(who)
+	local char = (who or player).Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then
+		return char, hum, root
 	end
 	return nil
 end
 
--- ==========================================
--- 3. CLICK-TO-RESPOND LOOP
--- ==========================================
-mouse.Button1Down:Connect(function()
-	if not aiEnabled then
+local function emote(name)
+	local char = body()
+	local animate = char and char:FindFirstChild("Animate")
+	local bindable = animate and animate:FindFirstChild("PlayEmote")
+	if bindable then
+		task.spawn(bindable.Invoke, bindable, name)
+	end
+end
+
+local function faceToward(who)
+	local _, _, myRoot = body()
+	local _, _, theirRoot = body(who)
+	if myRoot and theirRoot then
+		local look = Vector3.new(theirRoot.Position.X, myRoot.Position.Y, theirRoot.Position.Z)
+		if (look - myRoot.Position).Magnitude > 0.5 then
+			myRoot.CFrame = CFrame.lookAt(myRoot.Position, look)
+		end
+	end
+end
+
+local function act(action, who)
+	local _, hum, root = body()
+	if not hum then
 		return
 	end
-
-	local clickedPlayer = getPlayerFromHitPart(mouse.Target)
-	if not clickedPlayer then
-		return
+	if hum.Sit and action ~= "sit" then
+		hum.Sit = false
+		hum.Jump = true
+		task.wait(0.3)
 	end
 
-	selectedTargetPlayer = clickedPlayer
-	local lastMsg = lastChatByUserId[clickedPlayer.UserId] or ""
-	local reply = MiniLLM:GenerateReply(clickedPlayer.DisplayName, lastMsg)
+	if action == "jump" then
+		hum.Jump = true
+	elseif action == "sit" then
+		followTarget = nil
+		hum:MoveTo(root.Position)
+		hum.Sit = true
+	elseif action == "stop" then
+		followTarget = nil
+		hum:MoveTo(root.Position)
+	elseif action == "follow" and who then
+		followTarget, followUntil = who, os.clock() + 45
+	elseif action == "come" and who then
+		local _, _, theirRoot = body(who)
+		if theirRoot then
+			local away = root.Position - theirRoot.Position
+			if away.Magnitude > 5 then
+				hum:MoveTo(theirRoot.Position + away.Unit * 4)
+			end
+		end
+	elseif action == "walk" and not followTarget then
+		local angle = rng:NextNumber(0, math.pi * 2)
+		local distance = rng:NextNumber(10, 30)
+		local goal = root.Position + Vector3.new(math.cos(angle), 0, math.sin(angle)) * distance
+		-- only walk if there is ground at the destination (no leaping off ledges)
+		local params = RaycastParams.new()
+		params.FilterDescendantsInstances = { player.Character }
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		if workspace:Raycast(goal + Vector3.new(0, 5, 0), Vector3.new(0, -20, 0), params) then
+			hum:MoveTo(goal)
+		end
+	elseif action == "spin" then
+		for _ = 1, 24 do
+			if not root.Parent then
+				break
+			end
+			root.CFrame *= CFrame.Angles(0, math.rad(15), 0)
+			task.wait()
+		end
+	elseif action == "dance" or action == "wave" or action == "laugh"
+		or action == "cheer" or action == "point" then
+		emote(action)
+	end
+end
 
-	moveTowardTarget(clickedPlayer)
-	speakAsPlayer(reply)
+--==================== THE VOICE ====================--
+local lastSpoke = 0
+local function say(text)
+	if text == "" then
+		return
+	end
+	task.wait(math.max(0, lastSpoke + 3 - os.clock())) -- avoid the spam limit
+	if not enabled then
+		return
+	end
+	lastSpoke = os.clock()
+	local channels = TextChatService:FindFirstChild("TextChannels")
+	local general = channels and channels:FindFirstChild("RBXGeneral")
+	if general then
+		pcall(general.SendAsync, general, text)
+	else
+		warn("TinyBrain: RBXGeneral not found (the game must use TextChatService)")
+	end
+end
+
+local function respond(text, who)
+	local sentence, actions = think(text)
+	if who then
+		faceToward(who)
+	end
+	task.spawn(say, sentence)
+	for _, action in actions do
+		act(action, who)
+	end
+end
+
+--==================== SENSES ====================--
+TextChatService.MessageReceived:Connect(function(message)
+	local source = message.TextSource
+	if source and source.UserId ~= player.UserId then
+		local text = message.Text:gsub("&apos;", "'"):gsub("&quot;", '"'):gsub("&amp;", "&")
+		lastChat[source.UserId] = text
+	end
 end)
 
--- Periodic gentle follow/wander while a target is active
-RunService.Heartbeat:Connect(function(dt)
-	if not aiEnabled or not selectedTargetPlayer then
+Players.PlayerRemoving:Connect(function(who)
+	lastChat[who.UserId] = nil
+	if followTarget == who then
+		followTarget = nil
+	end
+end)
+
+local lastClick = 0
+mouse.Button1Down:Connect(function()
+	if not (enabled and ready) or os.clock() - lastClick < 2 then
 		return
 	end
+	local node = mouse.Target
+	while node and node ~= workspace do
+		local who = Players:GetPlayerFromCharacter(node)
+		if who and who ~= player then
+			lastClick = os.clock()
+			local text = lastChat[who.UserId]
+			if text then
+				status(`Replying to {who.DisplayName}`)
+				respond(text, who)
+			else
+				status(`{who.DisplayName} hasn't said anything yet`)
+			end
+			return
+		end
+		node = node.Parent
+	end
+end)
 
-	local myChar = player.Character
-	local theirChar = selectedTargetPlayer.Character
-	local humanoid = myChar and myChar:FindFirstChildOfClass("Humanoid")
-	local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart") :: BasePart?
-	local theirRoot = theirChar and theirChar:FindFirstChild("HumanoidRootPart") :: BasePart?
+UserInputService.InputBegan:Connect(function(input, typing)
+	if typing or input.KeyCode ~= Enum.KeyCode.P then
+		return
+	end
+	enabled = not enabled
+	followTarget = nil
+	if enabled then
+		controls:Disable()
+		status("AI ON  |  click a player  |  P = take control")
+	else
+		controls:Enable()
+		local _, hum, root = body()
+		if hum then
+			hum:MoveTo(root.Position)
+		end
+		status("AI OFF  |  P = give control to AI")
+	end
+end)
 
-	if humanoid and myRoot and theirRoot then
-		local dist = (theirRoot.Position - myRoot.Position).Magnitude
-		if dist > 8 then
-			humanoid:MoveTo(theirRoot.Position - (theirRoot.Position - myRoot.Position).Unit * 5)
+player.CharacterAdded:Connect(function()
+	followTarget = nil
+	task.wait(1)
+	if enabled then
+		controls:Disable()
+	end
+end)
+
+-- follow loop
+task.spawn(function()
+	while true do
+		task.wait(0.2)
+		if enabled and followTarget then
+			local _, hum, root = body()
+			local _, _, theirRoot = body(followTarget)
+			if os.clock() > followUntil then
+				followTarget = nil
+			elseif hum and theirRoot then
+				local gap = theirRoot.Position - root.Position
+				if gap.Magnitude > 6 then
+					hum:MoveTo(theirRoot.Position - gap.Unit * 4)
+					local speed = (root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude
+					if speed < 1 or gap.Y > 3 then
+						hum.Jump = true -- probably stuck on something
+					end
+				end
+			end
 		end
 	end
 end)
+
+--==================== WAKE UP ====================--
+train(function(progress)
+	status(`Training tiny brain... {math.floor(progress * 100)}%`)
+end)
+ready = true
+if enabled then
+	controls:Disable()
+	status("AI ON  |  click a player  |  P = take control")
+end
+
+-- when nothing is happening, the model decides what to do on its own
+while true do
+	task.wait(rng:NextNumber(6, 12))
+	if enabled and not followTarget and os.clock() - lastClick > 10 then
+		local sentence, actions = think("idle")
+		if os.clock() - lastSpoke > 30 then
+			task.spawn(say, sentence)
+		end
+		for _, action in actions do
+			act(action)
+		end
+	end
+end
