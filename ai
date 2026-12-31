@@ -8,6 +8,45 @@
 	To teach it something, add lines to DATA below. It trains when you join.
 ]]
 
+--==================== ON SCREEN FIRST ====================--
+print("[TinyBrain] script started")
+local player = game:GetService("Players").LocalPlayer
+if not player then
+	warn("[TinyBrain] this must run as a LocalScript while the game is playing")
+	return
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "TinyBrain"
+gui.ResetOnSpawn = false
+local label = Instance.new("TextLabel")
+label.Size = UDim2.fromOffset(330, 28)
+label.AnchorPoint = Vector2.new(0.5, 0.5)
+label.Position = UDim2.fromScale(0.5, 0.5) -- middle of the screen while training
+label.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+label.BackgroundTransparency = 0.25
+label.TextColor3 = Color3.new(1, 1, 1)
+label.Font = Enum.Font.GothamMedium
+label.TextSize = 14
+label.Text = "TinyBrain is starting..."
+label.Parent = gui
+
+local barBack = Instance.new("Frame")
+barBack.AnchorPoint = Vector2.new(0.5, 0)
+barBack.Position = UDim2.new(0.5, 0, 0.5, 20)
+barBack.Size = UDim2.fromOffset(330, 16)
+barBack.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+barBack.BorderSizePixel = 0
+barBack.Parent = gui
+local barFill = Instance.new("Frame")
+barFill.Size = UDim2.fromScale(0, 1)
+barFill.BackgroundColor3 = Color3.fromRGB(80, 220, 120)
+barFill.BorderSizePixel = 0
+barFill.Parent = barBack
+
+gui.DisplayOrder = 100 -- draw on top of other guis
+gui.Parent = player:WaitForChild("PlayerGui")
+
 --==================== TRAINING DATA ====================--
 -- { what it hears, what it says }.  <tags> are body actions it can choose.
 local DATA = [[
@@ -328,28 +367,22 @@ end
 local Players = game:GetService("Players")
 local TextChatService = game:GetService("TextChatService")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 
-local player = Players.LocalPlayer
 local mouse = player:GetMouse()
-local controls = require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule")):GetControls()
+-- used to switch your keyboard controls off while the AI drives
+local gotControls, controls = pcall(function()
+	local module = player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule", 5)
+	return require(module):GetControls()
+end)
+if not gotControls then
+	warn("[TinyBrain] couldn't get the controls module, carrying on without it:", controls)
+	controls = { Enable = function() end, Disable = function() end }
+end
 
 local enabled, ready = true, false
 local followTarget, followUntil = nil, 0
 local lastChat = {} -- [userId] = last message
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "TinyBrain"
-gui.ResetOnSpawn = false
-local label = Instance.new("TextLabel")
-label.Size = UDim2.fromOffset(330, 28)
-label.Position = UDim2.new(0.5, -165, 0, 8)
-label.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-label.BackgroundTransparency = 0.25
-label.TextColor3 = Color3.new(1, 1, 1)
-label.Font = Enum.Font.GothamMedium
-label.TextSize = 14
-label.Parent = gui
-gui.Parent = player:WaitForChild("PlayerGui")
 
 local function status(text)
 	label.Text = text
@@ -364,6 +397,55 @@ local function body(who)
 	end
 	return nil
 end
+
+-- LEGS: steer every frame, right AFTER Roblox's own controls so they can't cancel it
+local goal, goalStarted, lastHop = nil, 0, 0
+
+local function walkTo(position)
+	if not goal then
+		goalStarted = os.clock()
+	end
+	goal = position
+end
+
+local function halt()
+	goal = nil
+	local _, hum = body()
+	if hum then
+		hum:Move(Vector3.zero)
+	end
+end
+
+local function hop()
+	local _, hum = body()
+	if hum then
+		hum.Jump = true
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end
+
+RunService:BindToRenderStep("TinyBrainLegs", Enum.RenderPriority.Input.Value + 1, function()
+	if not (enabled and goal) then
+		return
+	end
+	local _, hum, root = body()
+	if not hum then
+		goal = nil
+		return
+	end
+	local offset = (goal - root.Position) * Vector3.new(1, 0, 1)
+	local elapsed = os.clock() - goalStarted
+	if offset.Magnitude < 2 or elapsed > 5 then
+		halt()
+		return
+	end
+	hum:Move(offset.Unit)
+	local speed = (root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude
+	if elapsed > 0.6 and speed < 1 and os.clock() - lastHop > 1 then
+		lastHop = os.clock()
+		hop() -- stuck on something
+	end
+end)
 
 local function emote(name)
 	local char = body()
@@ -396,15 +478,20 @@ local function act(action, who)
 		task.wait(0.3)
 	end
 
+	print("[TinyBrain] action:", action)
+	if root.Anchored or (hum.WalkSpeed == 0) then
+		warn("[TinyBrain] this game has your character frozen (anchored or WalkSpeed 0)")
+	end
+
 	if action == "jump" then
-		hum.Jump = true
+		hop()
 	elseif action == "sit" then
 		followTarget = nil
-		hum:MoveTo(root.Position)
+		halt()
 		hum.Sit = true
 	elseif action == "stop" then
 		followTarget = nil
-		hum:MoveTo(root.Position)
+		halt()
 	elseif action == "follow" and who then
 		followTarget, followUntil = who, os.clock() + 45
 	elseif action == "come" and who then
@@ -412,19 +499,22 @@ local function act(action, who)
 		if theirRoot then
 			local away = root.Position - theirRoot.Position
 			if away.Magnitude > 5 then
-				hum:MoveTo(theirRoot.Position + away.Unit * 4)
+				walkTo(theirRoot.Position + away.Unit * 4)
 			end
 		end
 	elseif action == "walk" and not followTarget then
-		local angle = rng:NextNumber(0, math.pi * 2)
-		local distance = rng:NextNumber(10, 30)
-		local goal = root.Position + Vector3.new(math.cos(angle), 0, math.sin(angle)) * distance
-		-- only walk if there is ground at the destination (no leaping off ledges)
+		-- try a few directions until one has ground (so it won't walk off ledges)
 		local params = RaycastParams.new()
 		params.FilterDescendantsInstances = { player.Character }
 		params.FilterType = Enum.RaycastFilterType.Exclude
-		if workspace:Raycast(goal + Vector3.new(0, 5, 0), Vector3.new(0, -20, 0), params) then
-			hum:MoveTo(goal)
+		for _ = 1, 8 do
+			local angle = rng:NextNumber(0, math.pi * 2)
+			local distance = rng:NextNumber(10, 30)
+			local spot = root.Position + Vector3.new(math.cos(angle), 0, math.sin(angle)) * distance
+			if workspace:Raycast(spot + Vector3.new(0, 5, 0), Vector3.new(0, -20, 0), params) then
+				walkTo(spot)
+				break
+			end
 		end
 	elseif action == "spin" then
 		for _ = 1, 24 do
@@ -516,15 +606,12 @@ UserInputService.InputBegan:Connect(function(input, typing)
 	end
 	enabled = not enabled
 	followTarget = nil
+	halt()
 	if enabled then
 		controls:Disable()
 		status("AI ON  |  click a player  |  P = take control")
 	else
 		controls:Enable()
-		local _, hum, root = body()
-		if hum then
-			hum:MoveTo(root.Position)
-		end
 		status("AI OFF  |  P = give control to AI")
 	end
 end)
@@ -549,10 +636,9 @@ task.spawn(function()
 			elseif hum and theirRoot then
 				local gap = theirRoot.Position - root.Position
 				if gap.Magnitude > 6 then
-					hum:MoveTo(theirRoot.Position - gap.Unit * 4)
-					local speed = (root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude
-					if speed < 1 or gap.Y > 3 then
-						hum.Jump = true -- probably stuck on something
+					walkTo(theirRoot.Position - gap.Unit * 4)
+					if gap.Y > 3 then
+						hop()
 					end
 				end
 			end
@@ -563,16 +649,22 @@ end)
 --==================== WAKE UP ====================--
 train(function(progress)
 	status(`Training tiny brain... {math.floor(progress * 100)}%`)
+	barFill.Size = UDim2.fromScale(progress, 1)
 end)
 ready = true
+barBack:Destroy()
+label.Position = UDim2.new(0.5, 0, 0, 60) -- get out of the way
+status("AI OFF  |  P = give control to AI")
 if enabled then
 	controls:Disable()
 	status("AI ON  |  click a player  |  P = take control")
 end
 
 -- when nothing is happening, the model decides what to do on its own
+task.wait(1)
+act("walk")
 while true do
-	task.wait(rng:NextNumber(6, 12))
+	task.wait(rng:NextNumber(3, 6))
 	if enabled and not followTarget and os.clock() - lastClick > 10 then
 		local sentence, actions = think("idle")
 		if os.clock() - lastSpoke > 30 then
